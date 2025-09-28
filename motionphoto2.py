@@ -10,12 +10,14 @@ import logging
 import os
 import shutil
 import sys
+import datetime
 
 from pathlib import Path
 from gooey import GooeyParser
 
 from Muxer import Muxer
-from utils import is_motion_photo, extract_video_from_image, input_output_binary_compare, load_defaults, save_defaults
+from utils import is_motion_photo, extract_video_from_image, input_output_binary_compare, load_defaults, save_defaults, \
+    find_existing_file_in_subdirs
 
 logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
@@ -24,57 +26,61 @@ logging.basicConfig(
     datefmt="%d/%m/%Y %H:%M:%S"
 )
 
+
 class Unbuffered(object):
-   def __init__(self, stream):
-       self.stream = stream
-   def write(self, data):
-       self.stream.write(data)
-       self.stream.flush()
-   def writelines(self, datas):
-       self.stream.writelines(datas)
-       self.stream.flush()
-   def __getattr__(self, attr):
-       return getattr(self.stream, attr)
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, data):
+        self.stream.write(data)
+        self.stream.flush()
+
+    def writelines(self, datas):
+        self.stream.writelines(datas)
+        self.stream.flush()
+
+    def __getattr__(self, attr):
+        return getattr(self.stream, attr)
+
 
 def main():
-    
     defaults = load_defaults()
-    
+
     parser = GooeyParser(
         prog="MotionPhoto2",
         description="Mux HEIC and JPG Live Photos into Google/Samsung Motion Photos",
     )
-    
+
     dir_group = parser.add_argument_group(
         "Process a Directory",
-        gooey_options={'columns':4}
+        gooey_options={'columns': 4}
     )
 
     dir_group.add_argument(
-        "-id", 
+        "-id",
         "--input-directory",
         metavar="Input Directory",
         help="Mux all the photos and videos in a directory",
         widget='DirChooser',
-        gooey_options={'full_width':True, 'initial_value':defaults['input_directory']}
+        gooey_options={'full_width': True, 'initial_value': defaults['input_directory']}
     )
-    
+
     dir_group.add_argument(
         "-r",
         "--recursive",
         metavar="Recursive",
         action="store_true",
         help="Recursively process subdirectories",
-        gooey_options={'initial_value':defaults['recursive']}
+        gooey_options={'initial_value': defaults['recursive']}
     )
 
     dir_group.add_argument(
-        "-em", 
+        "-em",
         "--exif-match",
         metavar="Match by EXIF",
         action="store_true",
         help="Match files by Live Photo metadata",
-        gooey_options={'initial_value':defaults['exif_match']}
+        gooey_options={'initial_value': defaults['exif_match']}
     )
 
     dir_group.add_argument(
@@ -83,16 +89,16 @@ def main():
         metavar="Incremental Mode",
         action="store_true",
         help="Skip photos already muxed in output",
-        gooey_options={'initial_value':defaults['incremental_mode']}
+        gooey_options={'initial_value': defaults['incremental_mode']}
     )
-    
+
     dir_group.add_argument(
         "-cu",
         "--copy-unmuxed",
         metavar="Copy Unmuxed",
         action="store_true",
         help="Copy other files",
-        gooey_options={'initial_value':defaults['copy_unmuxed']}
+        gooey_options={'initial_value': defaults['copy_unmuxed']}
     )
 
     dir_group.add_argument(
@@ -101,12 +107,12 @@ def main():
         metavar="Output Directory",
         help="Directory where to save the resulting Motion Photos",
         widget='DirChooser',
-        gooey_options={'full_width':True, 'initial_value':defaults['output_directory']}
+        gooey_options={'full_width': True, 'initial_value': defaults['output_directory']}
     )
 
     settings_group = parser.add_argument_group(
         "Settings",
-        gooey_options={'columns':4}
+        gooey_options={'columns': 4}
     )
 
     settings_group.add_argument(
@@ -115,16 +121,16 @@ def main():
         metavar="Delete Video",
         action="store_true",
         help="Delete video after muxing",
-        gooey_options={'initial_value':defaults['delete_video']}
+        gooey_options={'initial_value': defaults['delete_video']}
     )
-    
+
     settings_group.add_argument(
         "-o",
         "--overwrite",
         metavar="Overwrite",
         action="store_true",
         help="Overwrite the original image",
-        gooey_options={'initial_value':defaults['overwrite']}
+        gooey_options={'initial_value': defaults['overwrite']}
     )
 
     settings_group.add_argument(
@@ -133,16 +139,16 @@ def main():
         metavar="Keep Temp",
         action="store_true",
         help="Keep muxing temp files",
-        gooey_options={'initial_value':defaults['keep_temp']}
+        gooey_options={'initial_value': defaults['keep_temp']}
     )
-    
+
     settings_group.add_argument(
-        "-v", 
+        "-v",
         "--verbose",
         metavar="Verbose",
-        action="store_true", 
+        action="store_true",
         help="Verbose output",
-        gooey_options={'initial_value':defaults['verbose']}
+        gooey_options={'initial_value': defaults['verbose']}
     )
 
     file_group = parser.add_argument_group(
@@ -162,15 +168,15 @@ def main():
                 "JPG file|*.jpg|"
                 "All files (*.*)|*.*",
             'message': "Select image file",
-            'initial_value':defaults['input_image']
+            'initial_value': defaults['input_image']
         }
     )
-        
+
     file_group.add_argument(
         "-iv",
         "--input-video",
         metavar="Input Video",
-        help="Input file video (.mov, .mp4)", 
+        help="Input file video (.mov, .mp4)",
         widget='FileChooser',
         gooey_options={
             'wildcard':
@@ -178,12 +184,12 @@ def main():
                 "MP4 file|*.mp4|"
                 "All files (*.*)|*.*",
             'message': "Select video file",
-            'initial_value':defaults['input_video']
+            'initial_value': defaults['input_video']
         }
     )
 
     file_group.add_argument(
-        "-of", 
+        "-of",
         "--output-file",
         metavar="Output File",
         help="Output Live Photo filename",
@@ -195,7 +201,7 @@ def main():
                 "JPG file|*.jpg|"
                 "All files (*.*)|*.*",
             'message': "Target image file",
-            'initial_value':defaults['output_file']
+            'initial_value': defaults['output_file']
         }
     )
 
@@ -205,7 +211,7 @@ def main():
         metavar="No XMP",
         action="store_true",
         help="No XMP processing (just glue image and video using Samsung tags)",
-        gooey_options={'visible':False, 'initial_value':defaults['no_xmp']}
+        gooey_options={'visible': False, 'initial_value': defaults['no_xmp']}
     )
 
     args = parser.parse_args()
@@ -213,43 +219,35 @@ def main():
     if sys.stdout.encoding != 'UTF-8':
         sys.stdout = Unbuffered(codecs.getwriter('utf-8')(sys.stdout.buffer, 'strict'))
     if sys.stderr.encoding != 'UTF-8':
-        sys.stderr = Unbuffered(codecs.getwriter('utf-8')(sys.stderr.buffer, 'strict'))    
+        sys.stderr = Unbuffered(codecs.getwriter('utf-8')(sys.stderr.buffer, 'strict'))
 
     if args.input_directory is not None and (
-        args.input_image is not None or args.input_video is not None
+            args.input_image is not None or args.input_video is not None
     ):
         print("[ERROR] Input directory cannot be use with input-image or input-video")
         sys.exit(1)
-
     if args.input_directory is None:
         if args.input_image is None or args.input_video is None:
             print("[ERROR] Please provide both input image/video or input directory")
             sys.exit(1)
-
     if args.output_directory is None and args.copy_unmuxed is True:
         print("[ERROR] Copy unmuxed cannot be used without output directory")
         sys.exit(1)
-
     if args.output_directory is None and args.incremental_mode is True:
         print("[ERROR] Incremental mode cannot be used without output directory")
         sys.exit(1)
-
     if args.output_directory is not None and args.overwrite is True:
         print("[ERROR] Output directory cannot be use overwrite option")
         sys.exit(1)
-
     if args.output_file is not None and args.overwrite is True:
         print("[ERROR] Output file cannot be use overwrite option")
         sys.exit(1)
-
     if args.copy_unmuxed is True and args.overwrite is True:
         print("[ERROR] Copy Unmuxed cannot be used with overwrite option")
         sys.exit(1)
-
     if args.copy_unmuxed is True and args.delete_video is True:
         print("[ERROR] Copy Unmuxed cannot be used with delete-video option")
         sys.exit(1)
-
     if args.output_directory is not None:
         output_directory = f"{Path(args.output_directory).resolve()}"
         if os.path.exists(output_directory) is False:
@@ -259,207 +257,137 @@ def main():
             sys.exit(1)
         elif args.copy_unmuxed is not None:
             input_directory = f"{Path(args.input_directory).resolve()}"
-            if os.path.samefile(input_directory, output_directory): # Input directory and output directory cannot be same if copying unmuxed files
+            if os.path.samefile(input_directory,
+                                output_directory):
                 print("[ERROR] Output directory cannot be the same as input directory")
 
-    defaults['input_directory']=args.input_directory
-    defaults['recursive']=args.recursive
-    defaults['exif_match']=args.exif_match
-    defaults['incremental_mode']=args.incremental_mode
-    defaults['copy_unmuxed']=args.copy_unmuxed
-    defaults['output_directory']=args.output_directory
-    defaults['delete_video']=args.delete_video
-    defaults['overwrite']=args.overwrite
-    defaults['keep_temp']=args.keep_temp
-    defaults['verbose']=args.verbose
-    defaults['input_image']=args.input_image
-    defaults['input_video']=args.input_video
-    defaults['output_file']=args.output_file
-    defaults['no_xmp']=args.no_xmp
+    defaults['input_directory'] = args.input_directory
+    defaults['recursive'] = args.recursive
+    defaults['exif_match'] = args.exif_match
+    defaults['incremental_mode'] = args.incremental_mode
+    defaults['copy_unmuxed'] = args.copy_unmuxed
+    defaults['output_directory'] = args.output_directory
+    defaults['delete_video'] = args.delete_video
+    defaults['overwrite'] = args.overwrite
+    defaults['keep_temp'] = args.keep_temp
+    defaults['verbose'] = args.verbose
+    defaults['input_image'] = args.input_image
+    defaults['input_video'] = args.input_video
+    defaults['output_file'] = args.output_file
+    defaults['no_xmp'] = args.no_xmp
     save_defaults(defaults)
-            
+
     logger = logging.getLogger("ExifTool")
     logger.setLevel(logging.DEBUG if args.verbose else logging.INFO)
-    
+
     with exiftool.ExifToolHelper(
-        encoding="utf-8",
-        logger=logger if args.verbose is True else None
+            encoding="utf-8",
+            logger=logger if args.verbose is True else None
     ) as et:
 
         if args.input_directory is not None:
             print(f"Converting files in {args.input_directory}")
             input_directory = Path(args.input_directory).resolve()
-            
-            # Get files based on recursive flag
-            files = []
+            main_output_directory = Path(args.output_directory).resolve() if args.output_directory else None
+            run_output_directory = None
+
+            all_relative_files = []
             if args.recursive:
-                # Recursive mode: walk through all subdirectories
                 for root, _, filenames in os.walk(input_directory):
                     for filename in filenames:
-                        full_path = Path(root) / filename
-                        rel_path = full_path.relative_to(input_directory)
-                        files.append(str(rel_path))
+                        rel_path = (Path(root) / filename).relative_to(input_directory)
+                        all_relative_files.append(str(rel_path))
             else:
-                # Non-recursive mode: only process files in the specified directory
                 for filename in os.listdir(input_directory):
                     if os.path.isfile(input_directory / filename):
-                        files.append(filename)
-            
-            # Filter videos and images while preserving relative paths
-            videos = [
-                f for f in files
-                if Path(f).suffix.lower() in [".mp4", ".mov"]
-            ]
-            
-            images = [
-                f for f in files
-                if Path(f).suffix.lower() in [".heic", ".heif", ".avif", ".jpg", ".jpeg"]
-            ]
-            
-            unsupported = [
-                f for f in files
-                if Path(f).suffix.lower() not in [".mp4", ".mov", ".heic", ".heif", ".avif", ".jpg", ".jpeg"]
-            ]
+                        all_relative_files.append(filename)
 
-            unmatched_images = []
-            
-            if not args.exif_match: # match by file name
+            images_in_dir = [f for f in all_relative_files if Path(f).suffix.lower() in [".heic", ".heif", ".avif", ".jpg", ".jpeg"]]
+            image_paths_full = [input_directory / img for img in images_in_dir]
+
+            image_metadatas_raw = []
+            for img_full_path in image_paths_full:
+                try:
+                    meta = et.get_metadata([str(img_full_path)])[0]
+                    image_metadatas_raw.append(meta)
+                except Exception as e:
+                    logging.getLogger(__name__).warning(f"Failed to get metadata for {img_full_path}: {e}")
+                    image_metadatas_raw.append({})
+
+            image_metadatas_map = {
+                str(Path(img_full_path).relative_to(input_directory)): meta
+                for img_full_path, meta in zip(image_paths_full, image_metadatas_raw)
+            }
+
+            remaining_files = set(all_relative_files)
+
+            stats = {
+                "muxed": 0,
+                "copied": 0,
+                "skipped_muxed": 0,
+                "skipped_unmuxed": 0,
+                "new_files": []
+            }
+
+            def get_run_output_directory():
+                nonlocal run_output_directory
+                if args.incremental_mode and main_output_directory and run_output_directory is None:
+                    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                    run_output_directory = main_output_directory / timestamp
+                    print(f"Incremental run: New files for this session will be saved in: {run_output_directory}")
+                return run_output_directory
+
+            if not args.exif_match:
+                print("Running in filename matching mode.")
                 i = 0
-                for image in images:
+                for image in images_in_dir:
+                    if image not in remaining_files: continue
                     i += 1
                     image_path = Path(image)
-                    fname = str(image_path.with_suffix(''))
+                    current_image_meta = image_metadatas_map.get(str(image_path), {})
 
                     # Check if source image is already a motion photo
                     if is_motion_photo(input_directory / image, et):
+                        remaining_files.discard(image)
                         print(f"Input {image} is already a motion photo, skipping muxing...")
-                        if args.copy_unmuxed:
-                            unmatched_images.append(image)
-                        continue
-                    
-                    for ext in [".mp4", ".mov", ".MP4", ".MOV"]:
-                        video_fname = fname + ext
-                        if video_fname in videos:
-                            print(f"=========================[{i}/{len(images)}]")
-                            video = videos.pop(videos.index(video_fname))
-
-                            # Construct full paths for input files
-                            input_image = input_directory / image
-                            input_video = input_directory / video
-                            
-                            # Handle output directory structure
-                            output_subdirectory = args.output_directory                   
-                            if output_subdirectory is not None:
-                                # Preserve directory structure in output
-                                output_subdirectory = Path(output_subdirectory) / image_path.parent
-                                output_subdirectory = output_subdirectory.resolve()
-                                if not output_subdirectory.exists():
-                                    output_subdirectory.mkdir(parents=True, exist_ok=True)
-
-                            if args.incremental_mode:
-                                output_image_path = output_subdirectory / image_path.name
-                                if os.path.exists(output_image_path) and input_output_binary_compare(input_video,output_image_path):
-                                    print(f"Destination {image} is already a motion photo, skipping...")
-                                    break
-                            
-                            Muxer(
-                                image_fpath=str(input_image),
-                                video_fpath=str(input_video),
-                                exiftool=et,
-                                output_directory=str(output_subdirectory) if output_subdirectory else None,
-                                delete_video=args.delete_video,
-                                delete_temp=not args.keep_temp,
-                                overwrite=args.overwrite,
-                                no_xmp=args.no_xmp,
-                                verbose=args.verbose,
-                            ).mux()
-                            break
-                    else:
-                        print(f"No matching video found for {image}")
-                        if args.copy_unmuxed:
-                            unmatched_images.append(image)
-                        
-            else: # match by exif
-                image_paths = [input_directory / img for img in images]
-                video_paths = [input_directory / vid for vid in videos]
-                print("Running in EXIF matching mode.")
-                print("Getting metadata for images, please wait...")
-                image_metadatas = et.get_metadata([str(p) for p in image_paths])
-                print("Getting metadata for videos, please wait...")
-                video_metadatas = et.get_metadata([str(p) for p in video_paths])
-                
-                # Map content identifiers to video relative paths
-                content_id_to_video = {}
-                for meta, vid in zip(video_metadatas, videos):
-                    content_id = meta.get('QuickTime:ContentIdentifier')
-                    if content_id:
-                        content_id_to_video.setdefault(content_id.strip(), []).append(vid)
-                        if args.verbose:
-                            print(f"[DEBUG] Mapped video {vid} to ContentIdentifier: {content_id}")
-                
-                # Match images to videos
-                i = 0
-                for img, img_meta in zip(images, image_metadatas):
-                    i += 1
-
-                    # Check if source image is already a motion photo
-                    if is_motion_photo(input_directory / img, et):
-                        print(f"Input {img} is already a motion photo, skipping muxing...")
-                        if args.copy_unmuxed:
-                            unmatched_images.append(img)
                         continue
 
-                    content_id = img_meta.get('MakerNotes:ContentIdentifier')
-                    if args.verbose and content_id:
-                        print(f"[DEBUG] Image {img} has ContentIdentifier: {content_id}")
-                    if content_id and content_id.strip() in content_id_to_video:
-                        print(f"=========================[{i}/{len(images)}]")
-                        video = content_id_to_video[content_id.strip()][0]
+                    match_found = False
+                    potential_videos = [f for f in all_relative_files if Path(f).stem == image_path.stem and Path(f).suffix.lower() in [".mp4", ".mov"]]
+                    for video in potential_videos:
+                        if video not in remaining_files: continue
 
-                        if args.copy_unmuxed:
-                            for vid in content_id_to_video[content_id.strip()]:
-                                if vid in videos:
-                                    videos.remove(vid)
-                        
-                        # Construct full paths for input files
-                        input_image = input_directory / img
-                        input_video = input_directory / video
-                        
-                        # Handle output directory structure
-                        output_subdirectory = args.output_directory
-                        if output_subdirectory is not None:
-                            image_path = Path(img)
-                            output_subdirectory = Path(output_subdirectory) / image_path.parent
-                            output_subdirectory = output_subdirectory.resolve()
-                            if not output_subdirectory.exists():
-                                output_subdirectory.mkdir(parents=True, exist_ok=True)
+                        match_found = True
 
-                        if args.incremental_mode:
-                            # Try matching using Content id
-                            output_image_path = output_subdirectory / image_path.name
-                            if os.path.exists(output_image_path):
-                                output_metadata = et.get_metadata(output_image_path)[0]
-                                output_image_content_id = output_metadata.get('MakerNotes:ContentIdentifier')
-                                output_video_data_from_image = extract_video_from_image(output_image_path, et)
+                        print(f"=========================[{i}/{len(images_in_dir)}]")
 
-                                # Check if content IDs match
-                                if all((output_video_data_from_image,
-                                        output_image_content_id,
-                                        output_video_data_from_image.find(output_image_content_id.strip().encode()) != -1,
-                                        output_video_data_from_image.find(content_id.strip().encode()) != -1)):
-                                        if args.verbose:
-                                            print(f"[DEBUG] ContentIdentifier '{content_id.strip()}' of the source {input_image} and {output_image_path} destination matches")
-                                        print(f"Destination {img} as it is already a motion photo, skipping...")
-                                        continue
-                                else:
-                                    # Do binary comparison to check input and output
-                                    if input_output_binary_compare(input_video,output_image_path):
-                                        print(f"Destination {img} is already a motion photo, skipping...")
-                                        continue
-                        
+                        if args.incremental_mode and main_output_directory:
+                            expected_output_ext = current_image_meta.get('File:FileTypeExtension')
+
+                            existing_output_file = find_existing_file_in_subdirs(
+                                main_output_directory,
+                                image_path,
+                                expected_output_ext
+                            )
+
+                            if existing_output_file and input_output_binary_compare(str(input_directory / video), str(existing_output_file)):
+                                print(f"Destination {image} found in a previous run ({existing_output_file}), skipping...")
+                                stats["skipped_muxed"] += 1
+                                remaining_files.discard(image)
+                                remaining_files.discard(video)
+                                break
+
+                        current_run_dir = get_run_output_directory()
+                        if current_run_dir and not current_run_dir.exists():
+                            current_run_dir.mkdir(parents=True, exist_ok=True)
+
+                        output_subdirectory = current_run_dir / image_path.parent if current_run_dir else None
+                        if output_subdirectory and not output_subdirectory.exists():
+                            output_subdirectory.mkdir(parents=True, exist_ok=True)
+
                         Muxer(
-                            image_fpath=str(input_image),
-                            video_fpath=str(input_video),
+                            image_fpath=str(input_directory / image),
+                            video_fpath=str(input_directory / video),
                             exiftool=et,
                             output_directory=str(output_subdirectory) if output_subdirectory else None,
                             delete_video=args.delete_video,
@@ -468,31 +396,158 @@ def main():
                             no_xmp=args.no_xmp,
                             verbose=args.verbose,
                         ).mux()
+
+                        stats["muxed"] += 1
+                        stats["new_files"].append(f"[Muxed] {str(image_path)}")
+
+                        remaining_files.discard(image)
+                        remaining_files.discard(video)
+                        break
+                    if not match_found:
+                        print(f"No matching video found for {image}")
+            else: # match by exif
+                print("Running in EXIF matching mode.")
+
+                content_id_to_video = {}
+                current_videos_for_exif_match = [f for f in all_relative_files if f in remaining_files and Path(f).suffix.lower() in [".mp4", ".mov"]]
+
+                batch_size = 50
+                for k in range(0, len(current_videos_for_exif_match), batch_size):
+                    batch_videos = current_videos_for_exif_match[k:k+batch_size]
+                    batch_video_paths_full = [input_directory / vid for vid in batch_videos]
+                    batch_video_metadatas = et.get_metadata([str(p) for p in batch_video_paths_full])
+                    for meta, vid_rel_path in zip(batch_video_metadatas, batch_videos):
+                        content_id = meta.get('QuickTime:ContentIdentifier')
+                        if content_id:
+                            content_id_to_video.setdefault(content_id.strip(), []).append(vid_rel_path)
+
+                i = 0
+                for img in images_in_dir:
+                    if img not in remaining_files: continue
+                    i += 1
+                    image_path = Path(img)
+                    current_image_meta = image_metadatas_map.get(str(image_path), {})
+
+                    if is_motion_photo(input_directory / img, et):
+                        remaining_files.discard(img)
+                        print(f"Input {img} is already a motion photo, skipping muxing...")
+                        continue
+
+                    content_id = current_image_meta.get('MakerNotes:ContentIdentifier')
+                    if content_id and content_id.strip() in content_id_to_video:
+                        matched_videos = content_id_to_video[content_id.strip()]
+
+                        video_to_mux = None
+                        for v in matched_videos:
+                            if v in remaining_files:
+                                video_to_mux = v
+                                break
+
+                        if video_to_mux is None:
+                            print(f"No available matching video found in remaining files for {img}, skipping.")
+                            continue
+
+                        print(f"=========================[{i}/{len(images_in_dir)}]")
+
+                        if args.incremental_mode and main_output_directory:
+                            expected_output_ext = current_image_meta.get('File:FileTypeExtension')
+
+                            existing_output_file = find_existing_file_in_subdirs(
+                                main_output_directory,
+                                image_path,
+                                expected_output_ext
+                            )
+                            if existing_output_file and input_output_binary_compare(str(input_directory / video_to_mux), str(existing_output_file)):
+                                print(f"Destination {img} found in a previous run ({existing_output_file}), skipping...")
+                                stats["skipped_muxed"] += 1
+                                remaining_files.discard(img)
+                                for v in matched_videos:
+                                    remaining_files.discard(v)
+                                continue
+
+                        current_run_dir = get_run_output_directory()
+                        if current_run_dir and not current_run_dir.exists():
+                            current_run_dir.mkdir(parents=True, exist_ok=True)
+
+                        output_subdirectory = current_run_dir / image_path.parent if current_run_dir else None
+                        if output_subdirectory and not output_subdirectory.exists():
+                            output_subdirectory.mkdir(parents=True, exist_ok=True)
+
+                        Muxer(
+                            image_fpath=str(input_directory / img),
+                            video_fpath=str(input_directory / video_to_mux),
+                            exiftool=et,
+                            output_directory=str(output_subdirectory) if output_subdirectory else None,
+                            delete_video=args.delete_video,
+                            delete_temp=not args.keep_temp,
+                            overwrite=args.overwrite,
+                            no_xmp=args.no_xmp,
+                            verbose=args.verbose,
+                        ).mux()
+
+                        stats["muxed"] += 1
+                        stats["new_files"].append(f"[Muxed] {str(image_path)}")
+
+                        remaining_files.discard(img)
+                        for v in matched_videos:
+                            remaining_files.discard(v)
                     else:
                         print(f"No matching video found for {img}")
-                        if args.copy_unmuxed:
-                            unmatched_images.append(img)
 
-            # Copy unmuxed images and videos while preserving the directory structure
             if args.copy_unmuxed:
                 print("=" * 25)
-                print("Copying unmuxed files...")
-                for file in itertools.chain(unmatched_images, videos, unsupported):
-                    # Handle output directory structure
-                    output_subdirectory = args.output_directory
-                    if output_subdirectory is not None:
-                        file_path = Path(file)
-                        output_subdirectory = Path(output_subdirectory) / file_path.parent
-                        output_subdirectory = output_subdirectory.resolve()
+                files_to_copy = sorted(list(remaining_files))
+                if files_to_copy:
+                    print(f"Copying {len(files_to_copy)} unmuxed files...")
+                else:
+                    print("No new unmuxed files to copy.")
+
+                for file in files_to_copy:
+                    file_path = Path(file)
+
+                    if args.incremental_mode and main_output_directory:
+                        existing_output_file = find_existing_file_in_subdirs(
+                            main_output_directory,
+                            file_path
+                        )
+
+                        if existing_output_file and filecmp.cmp(input_directory / file, existing_output_file, shallow=False):
+                            if args.verbose:
+                                print(f"[DEBUG] File {file} already exists in a previous run and is identical, skipping copy...")
+                            stats["skipped_unmuxed"] += 1
+                            continue
+
+                    current_run_dir = get_run_output_directory()
+                    if current_run_dir and not current_run_dir.exists():
+                        current_run_dir.mkdir(parents=True, exist_ok=True)
+
+                    output_subdirectory = current_run_dir / file_path.parent if current_run_dir else None
+
+                    if output_subdirectory:
                         if not output_subdirectory.exists():
                             output_subdirectory.mkdir(parents=True, exist_ok=True)
-                    print(f"Copying {file} to {output_subdirectory}")
-                    if os.path.exists(output_subdirectory / file_path.name) and filecmp.cmp(input_directory / file, output_subdirectory / file_path.name):
-                        if args.verbose:
-                            print(f"[DEBUG][WARNING] File {file} already exists in output directory, skipping..." )
-                        continue
-                    shutil.copy2(input_directory / file, output_subdirectory)
+                        print(f"Copying {file} to {output_subdirectory}")
+                        shutil.copy2(input_directory / file, output_subdirectory)
+                        stats["copied"] += 1
+                        stats["new_files"].append(f"[Copied] {str(file_path)}")
+
             print("=" * 25)
+
+            total_skipped = stats["skipped_muxed"] + stats["skipped_unmuxed"]
+            total_new = stats["muxed"] + stats["copied"]
+
+            print("Run Summary:")
+            print(f"  - New Motion Photos created: {stats['muxed']}")
+            print(f"  - New unmuxed files copied: {stats['copied']}")
+            print(f"  - Total new files processed: {total_new}")
+            print(f"  - Skipped (already exist): {total_skipped}")
+
+            if total_new > 0 and args.verbose:
+                print("\nList of new files processed in this run:")
+                for new_file in stats["new_files"]:
+                    print(f"  - {new_file}")
+
+            print("Done.")
         else:
             Muxer(
                 image_fpath=args.input_image,
@@ -515,10 +570,7 @@ if __name__ == "__main__":
                      progress_regex=r"^=+\[(\d+)/(\d+)]$",
                      progress_expr="x[0] / x[1] * 100",
                      show_restart_button=False,
-                    )(main)
-    # Gooey reruns the script with this parameter for the actual execution.
-    # Since we don't use decorator to enable commandline use, remove this parameter
-    # and just run the main when in commandline mode.
+                     )(main)
     if '--ignore-gooey' in sys.argv:
         sys.argv.remove('--ignore-gooey')
     main()
