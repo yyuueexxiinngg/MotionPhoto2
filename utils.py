@@ -1,12 +1,18 @@
+import ctypes
+import errno
 import exiftool
 import json
 import logging
 import os
 import re
+import shutil
+import stat
 import struct
+import sys
+import uuid
 
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union
 
 import constants as const
 
@@ -172,3 +178,207 @@ def find_existing_file_in_subdirs(main_output_dir: Path, relative_input_path: Pa
             if potential_path.exists():
                 return potential_path
     return None
+
+
+# ---------------------------------------------------------------------------
+# macOS APFS clonefile 底层初始化
+# ---------------------------------------------------------------------------
+if sys.platform == "darwin":
+    try:
+        _libc = ctypes.CDLL(None, use_errno=True)
+        _clonefile = _libc.clonefile
+        _clonefile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        _clonefile.restype = ctypes.c_int
+    except Exception:
+        _clonefile = None
+else:
+    _clonefile = None
+
+
+def _force_unlock(path: Path) -> None:
+    """清除 macOS 锁定标志 (UF_IMMUTABLE / SF_IMMUTABLE) 及 Windows/POSIX 只读保护。
+    对软链接操作时使用 follow_symlinks=False，防止穿透修改链接目标或因断链报错。
+    """
+    if not path.is_symlink() and not path.exists():
+        return
+
+    # 1. macOS 专属标志清除
+    if sys.platform == "darwin" and hasattr(os, "chflags"):
+        try:
+            st = path.lstat()
+            flags = getattr(st, "st_flags", 0)
+            immutable_mask = getattr(stat, "UF_IMMUTABLE", 0x2) | getattr(stat, "SF_IMMUTABLE", 0x20000)
+            if flags & immutable_mask:
+                try:
+                    os.chflags(path, flags & ~immutable_mask, follow_symlinks=False)
+                except (TypeError, NotImplementedError):
+                    os.chflags(path, flags & ~immutable_mask)
+        except OSError:
+            pass
+
+    # 2. 全平台只读属性清除
+    try:
+        cur_mode = path.lstat().st_mode
+        new_mode = cur_mode | stat.S_IWUSR | stat.S_IWRITE
+        try:
+            os.chmod(path, new_mode, follow_symlinks=False)
+        except (TypeError, NotImplementedError):
+            os.chmod(path, new_mode)
+    except OSError:
+        pass
+
+
+def _is_same_entity(src: Path, dest: Path, follow_symlinks: bool) -> bool:
+    """严格判断两路径是否指向物理上的同一个实体"""
+    try:
+        if follow_symlinks:
+            return os.path.samefile(src, dest)
+        else:
+            s1 = src.lstat()
+            s2 = dest.lstat()
+            # 避免在 FAT32 等没有 inode 的文件系统上 (st_ino=0) 产生同名误判
+            if s1.st_ino != 0 and s2.st_ino != 0:
+                return os.path.samestat(s1, s2)
+            return src.absolute() == dest.absolute()
+    except OSError:
+        return False
+
+
+def copy_or_clone(
+    src: Union[str, Path],
+    dest: Union[str, Path],
+    *,
+    overwrite: bool = True,
+    follow_symlinks: bool = True
+) -> Path:
+    """工业级安全文件克隆与复制：
+    - macOS APFS: 优先使用系统 clonefile 实现写时复制 CoW 克隆 (0 空间消耗)
+    - 全平台安全: 采用同目录临时文件 + os.replace 原子替换，中途崩溃绝不破坏原目标
+    - 严密拦截: 同文件自毁、目录误传、软链接穿透与系统级锁定属性
+    """
+    src_path = Path(src)
+    dest_path = Path(dest)
+
+    # 1. 检查源文件存在性与类型
+    try:
+        src_st = src_path.lstat()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Source file does not exist: {src_path}") from None
+
+    src_is_link = stat.S_ISLNK(src_st.st_mode)
+
+    # 拦截源文件为目录的情况（统一文件复制行为）
+    if stat.S_ISDIR(src_st.st_mode) if not (src_is_link and follow_symlinks) else src_path.is_dir():
+        raise IsADirectoryError(f"Source is a directory, not a regular file: {src_path}")
+
+    # 如果要求跟随软链接，但目标实体不存在（断链）
+    if src_is_link and follow_symlinks and not src_path.exists():
+        raise FileNotFoundError(f"Source symlink is broken: {src_path}")
+
+    # 2. 目标若为目录（包含已存在目录或以路径分隔符结尾表明目录意图），补齐源文件名
+    is_dest_dir = dest_path.is_dir() or (isinstance(dest, str) and dest.endswith(("/", "\\", os.sep)))
+    if is_dest_dir:
+        dest_path.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_path / src_path.name
+
+    # 3. 确保目标父目录有效
+    dest_parent = dest_path.parent
+    try:
+        dest_parent.mkdir(parents=True, exist_ok=True)
+    except FileExistsError as e:
+        raise NotADirectoryError(f"Destination parent component is not a directory: {dest_parent}") from e
+
+    # 4. 校验目标冲突与同文件防自毁
+    dest_exists = dest_path.is_symlink() or dest_path.exists()
+    if dest_exists:
+        if dest_path.is_dir():
+            raise IsADirectoryError(f"Destination path is an existing directory: {dest_path}")
+
+        if _is_same_entity(src_path, dest_path, follow_symlinks):
+            raise shutil.SameFileError(f"'{src_path}' and '{dest_path}' are the same file")
+
+        if not overwrite:
+            raise FileExistsError(f"Destination file already exists: {dest_path}")
+
+    # 5. 不跟随软链接场景 (follow_symlinks=False 且源本身是链接)
+    if src_is_link and not follow_symlinks:
+        link_target = os.readlink(src_path)
+        tmp_link = dest_parent / f".tmp_sym_{os.getpid()}_{uuid.uuid4().hex}"
+        try:
+            os.symlink(link_target, tmp_link)
+            try:
+                shutil.copystat(src_path, tmp_link, follow_symlinks=False)
+            except (OSError, ValueError):
+                pass
+
+            try:
+                os.replace(tmp_link, dest_path)
+            except PermissionError:
+                _force_unlock(tmp_link)
+                _force_unlock(dest_path)
+                os.replace(tmp_link, dest_path)
+        finally:
+            if tmp_link.is_symlink() or tmp_link.exists():
+                try:
+                    _force_unlock(tmp_link)
+                    tmp_link.unlink()
+                except OSError:
+                    pass
+        return dest_path
+
+    # 6. 生成安全的临时文件名（必须与 dest 处于同一父目录下保障原子 replace）
+    tmp_dest = dest_parent / f".tmp_cow_{os.getpid()}_{uuid.uuid4().hex}"
+
+    cloned_ok = False
+    try:
+        # -------------------------------------------------------------------
+        # 尝试 APFS clonefile 克隆
+        # -------------------------------------------------------------------
+        if _clonefile is not None:
+            try:
+                real_src = src_path.resolve() if follow_symlinks else src_path
+                dest_parent_st = dest_parent.stat()
+                real_src_st = real_src.stat()
+
+                # clonefile 仅支持在同一 APFS 文件系统卷内部执行
+                if real_src_st.st_dev == dest_parent_st.st_dev:
+                    ret = _clonefile(os.fsencode(real_src), os.fsencode(tmp_dest), 0)
+                    if ret == 0:
+                        cloned_ok = True
+                    else:
+                        err = ctypes.get_errno()
+                        if err == errno.ENOSPC:
+                            raise OSError(errno.ENOSPC, "No space left on device")
+            except OSError as e:
+                if getattr(e, "errno", None) == errno.ENOSPC:
+                    raise
+            except Exception:
+                pass
+
+        # -------------------------------------------------------------------
+        # 兜底：流式复制到临时文件
+        # -------------------------------------------------------------------
+        if not cloned_ok:
+            shutil.copy2(src_path, tmp_dest, follow_symlinks=follow_symlinks)
+
+        # -------------------------------------------------------------------
+        # 原子覆盖目标文件
+        # -------------------------------------------------------------------
+        try:
+            os.replace(tmp_dest, dest_path)
+        except PermissionError:
+            # 必须同时解锁源临时文件与目标文件，防止 UF_IMMUTABLE 导致 replace 失败
+            _force_unlock(tmp_dest)
+            _force_unlock(dest_path)
+            os.replace(tmp_dest, dest_path)
+
+    finally:
+        # 确保临时文件抹除（清理前必须先解锁，避免残留不可删垃圾）
+        if tmp_dest.is_symlink() or tmp_dest.exists():
+            try:
+                _force_unlock(tmp_dest)
+                tmp_dest.unlink()
+            except OSError:
+                pass
+
+    return dest_path

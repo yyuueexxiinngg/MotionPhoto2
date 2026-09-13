@@ -17,7 +17,7 @@ from gooey import GooeyParser
 
 from Muxer import Muxer
 from utils import is_motion_photo, extract_video_from_image, input_output_binary_compare, load_defaults, save_defaults, \
-    find_existing_file_in_subdirs
+    find_existing_file_in_subdirs, copy_or_clone
 
 logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
@@ -527,7 +527,7 @@ def main():
                         if not output_subdirectory.exists():
                             output_subdirectory.mkdir(parents=True, exist_ok=True)
                         print(f"Copying {file} to {output_subdirectory}")
-                        shutil.copy2(input_directory / file, output_subdirectory)
+                        copy_or_clone(input_directory / file, output_subdirectory)
                         stats["copied"] += 1
                         stats["new_files"].append(f"[Copied] {str(file_path)}")
 
